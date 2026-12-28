@@ -73,6 +73,8 @@ def ok(name,good,info=''):
     print('  ok  ' if good else '  --  ',name)
     if not good: bad(name,info)
 WAKE="Object.defineProperty(document,'hidden',{value:false,configurable:true});document.dispatchEvent(new Event('visibilitychange'))"
+VV="""(()=>{const t=new EventTarget();t.o=0;t.k=0;Object.defineProperties(t,{offsetTop:{get(){return t.o}},height:{get(){return innerHeight-t.k}},width:{get(){return innerWidth}},scale:{value:1},offsetLeft:{value:0},pageTop:{get(){return scrollY+t.o}}});Object.defineProperty(window,'visualViewport',{value:t});window.__vv=t})()"""
+SHEET="""(()=>{const w=document.querySelectorAll('.ws');if(w.length!=1)return w.length+' sheets';const r=w[0].querySelector('.sh').getBoundingClientRect(),a=__vv.o,z=a+innerHeight-__vv.k;if(Math.abs(z-r.bottom)>2)return 'off the bottom by '+Math.round(z-r.bottom);if(r.top<a-1)return 'runs off the top';if(r.left<0||r.right>innerWidth+1)return 'off the side';return 'ok'})()"""
 with sync_playwright() as p:
   b=p.chromium.launch()
   print('1. Every screen')
@@ -102,6 +104,43 @@ with sync_playwright() as p:
   ok('route moves to the new day overnight',g.evaluate("selDate==today()"));c.close()
   c,g=ctx(b,390,844);g.evaluate("go('days')");g.set_viewport_size(dict(width=844,height=390));g.wait_for_timeout(300);g.set_viewport_size(dict(width=390,height=844));g.wait_for_timeout(500)
   x=g.evaluate(CHK);ok('rotating and back',not x,x);c.close()
+  # the dials, on a pretend iPhone whose visible area shifts without warning
+  c,g=ctx(b,390,844);c.add_init_script(VV);g.reload();g.wait_for_timeout(450);cd=c.new_cdp_session(g)
+  def touch(k,pts): cd.send('Input.dispatchTouchEvent',dict(type=k,touchPoints=pts))
+  def drag(y0,y1):
+      touch('touchStart',[dict(x=200,y=y0)])
+      for i in range(1,11): touch('touchMove',[dict(x=200,y=y0+(y1-y0)*i/10)]);g.wait_for_timeout(12)
+      touch('touchEnd',[]);g.wait_for_timeout(350)
+  shut=lambda:g.evaluate("__vv.o=0;__vv.k=0;document.querySelectorAll('.ws').forEach(x=>x.remove())")
+  OPEN={'reading/dose dials':("go('pool',{pid:'p2',date:today()})",'[data-a=pick]'),'route day':("go('prof',{pid:'p2'})",'[data-a=rday]'),'pool size':("go('prof',{pid:'p2'})",'[data-a=pvol]'),'skip':("go('day',{date:today()})",'[data-a=rskip]'),'delete box':("go('prof',{pid:'p2'})",'[data-a=delpool]')}
+  for n,(js,sel) in OPEN.items():
+      g.evaluate(js);cnt=min(g.locator(sel).count(),12);res=[]
+      if not cnt: bad('no button found for',n)
+      for k in range(cnt):
+          for y,o in((0,0),(9999,0),(300,-60),(300,120)):
+              g.evaluate(js);g.evaluate(f"scrollTo(0,{y});__vv.o={o}");g.evaluate("([s,k])=>document.querySelectorAll(s)[k].click()",[sel,k]);g.wait_for_timeout(110)
+              x=g.evaluate(SHEET)
+              if x!='ok': res.append((k,y,o,x))
+              shut()
+      ok(n+f' open in place ({cnt*4} ways)',not res,res[:3])
+  g.evaluate("go('pool',{pid:'p2',date:today()});scrollTo(0,300)");g.evaluate("document.querySelector('[data-a=pick]').click()");g.wait_for_timeout(1500)
+  y0=g.evaluate('scrollY');drag(200,60);ok('page stays put behind an open dial',g.evaluate('scrollY')==y0)
+  g.evaluate("__vv.o=90");g.wait_for_timeout(500);ok('dial follows a late, silent shift',g.evaluate(SHEET)=='ok',g.evaluate(SHEET));g.evaluate("__vv.o=0");g.wait_for_timeout(500);ok('dial returns after the shift',g.evaluate(SHEET)=='ok',g.evaluate(SHEET))
+  a=g.evaluate("document.querySelector('.ws .sc').scrollTop");r=g.evaluate("(()=>{const r=document.querySelector('.ws .wh').getBoundingClientRect();return r.top+r.height/2})()");drag(r,r-90)
+  ok('dial still spins',g.evaluate("(a)=>{const s=document.querySelector('.ws .sc');return !s||s.scrollTop!=a}",a));shut();c.close()
+  # top bar: date never cut off, week strip never half hidden when a route opens
+  for w in(320,375,390,430):
+      c,g=ctx(b,w,740)
+      x=g.evaluate("""()=>{const o=new Set();for(const f of ['days','settings','filters','cust'])for(let i=0;i<360;i+=3){navSt=[];go(f);const d=new Date();d.setDate(d.getDate()+i-30);go('day',{date:dkey(d)});scrollTo(0,0);const h=document.querySelector('.subhd h2');if(h.scrollWidth>h.clientWidth+1)o.add('title '+h.innerText);const n=document.querySelector('.wsb.on').getBoundingClientRect(),c=document.querySelector('.wsc').getBoundingClientRect(),t=document.querySelector('.dstk').getBoundingClientRect();if(n.top<c.top+2||n.bottom>c.bottom-2||n.left<c.left||n.right>c.right||n.top<t.bottom)o.add('day '+selDate)}return [...o].slice(0,5)}""")
+      ok(f'date never cut off at {w}px',not x,x);c.close()
+  res=[]
+  for nd in range(0,12):
+      D=dict(pools=[dict(id='p%d'%i,name='Stop %d'%i,day=wd,ord=i) for i in range(12)],readings=[dict(id='r%d'%i,pid='p%d'%i,b='pool',t=now-60000*(20-i),v=dict(fc='3'),ds={},notes='') for i in range(nd)])
+      c,g=ctx(b,390,844,data=D);g.evaluate("go('day',{date:today()})");g.wait_for_timeout(900)
+      x=g.evaluate("(()=>{const s=document.querySelector('.dstrip').getBoundingClientRect(),b=document.querySelector('.dstk').getBoundingClientRect(),r=document.querySelector('.card.nx').getBoundingClientRect(),n=nav.getBoundingClientRect().top;return (s.top<b.bottom-1&&s.bottom>b.bottom+1)?'strip half hidden':(r.top<b.bottom||r.bottom>n)?'next stop hidden':''})()")
+      if x: res.append((nd,x))
+      c.close()
+  ok('route opens cleanly after any number of stops',not res,res)
   if '--quick' not in sys.argv:
     print('3. Random tapping')
     SKIP="mode,signout,copylink,appupd,backup,csv,restore,photo,addpic,fidon,fidoff,pwreset,ctext"
